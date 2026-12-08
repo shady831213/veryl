@@ -1,12 +1,9 @@
-name: Regression
+name: PR 3838 Ubuntu mirror retry
 
 on:
   push:
     branches:
-      - master
-  pull_request:
-  # Dispatched by master_cache_refresh.yml for master commits that got no push run.
-  workflow_dispatch:
+      - ci/pr-3838-rust-dist-rust-mirror-xqqd
 
 permissions:
   contents: read
@@ -25,21 +22,9 @@ jobs:
           - os: ubuntu-latest
             rust: stable
             target: x86_64-unknown-linux-gnu
-          - os: ubuntu-24.04-arm
-            rust: stable
-            target: aarch64-unknown-linux-gnu
-          - os: macOS-latest
-            rust: stable
-            target: aarch64-apple-darwin
-          - os: windows-latest
-            rust: stable
-            target: x86_64-pc-windows-msvc
-          - os: windows-11-arm
-            rust: stable
-            target: aarch64-pc-windows-msvc
-
     runs-on: ${{ matrix.os }}
     env:
+      RUSTUP_DIST_SERVER: https://static-rust-lang-org.s3.us-west-1.amazonaws.com
       RUSTC_WRAPPER: sccache
       CARGO_INCREMENTAL: "0"
       # ~0.5G holds one full build closure; 1G adds a generation of headroom.
@@ -55,6 +40,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         with:
+          repository: veryl-lang/veryl
+          ref: 1c36c187eb574710d870be246e2a09ca41a2de3b
           persist-credentials: false
       # Windows file I/O is slow on the build outputs. On Windows the build runs
       # in a copy of the workspace on a trusted Dev Drive (ReFS, no Defender
@@ -179,243 +166,3 @@ jobs:
         with:
           path: ${{ steps.aot-c.outputs.dir }}/*.so
           key: aot-c-${{ matrix.target }}-${{ steps.aot-c.outputs.gen }}-${{ github.sha }}
-
-  gen_sv:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - name: Setup Rust
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update --component rustfmt
-          rustup default stable
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          shared-key: gen_sv
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Run gen_sv
-        run: make gen_sv
-      - name: Check gen_sv
-        run: git diff --exit-code
-
-  rustfmt:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - name: Setup Rust
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update --component rustfmt
-          rustup default stable
-      - name: Run rustfmt
-        run: cargo fmt -- --check
-
-  clippy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - name: Setup Rust
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update --component clippy
-          rustup default stable
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          shared-key: clippy
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Run clippy
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Check metadata Git backend feature subsets
-        run: |
-          for features in git-command git-gitoxide git-command,git-gitoxide; do
-            cargo clippy --locked -p veryl-metadata --lib --no-default-features --features "$features" -- -D warnings
-          done
-
-  # Build the release-verylup veryl binary once and share it via an artifact;
-  # std / heliodor / cocotb consume it instead of each rebuilding (less redundant
-  # compile + fewer heavy jobs competing for runners).
-  build-veryl:
-    runs-on: ubuntu-latest
-    env:
-      RUSTC_WRAPPER: sccache
-      CARGO_INCREMENTAL: "0"
-      SCCACHE_CACHE_SIZE: "1G"
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - name: Setup Rust
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-      # Same rust-cache + sccache split as the build job above (deps via
-      # rust-cache; workspace crates via sccache, under a distinct -sccache key).
-      - uses: Swatinem/rust-cache@v2.9.3
-        with:
-          shared-key: build-veryl-sccache
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      - uses: mozilla-actions/sccache-action@v0.0.11
-        with:
-          disable_annotations: true
-      - uses: actions/cache/restore@v6.1.0
-        continue-on-error: true
-        with:
-          path: ~/.cache/sccache
-          key: sccache-build-veryl-${{ github.sha }}
-          restore-keys: sccache-build-veryl-
-      - name: Build veryl
-        run: cargo build --profile release-verylup --bin veryl
-      - name: sccache stats
-        if: always()
-        run: sccache --show-stats
-      - uses: actions/cache/save@v6.1.0
-        if: github.ref == 'refs/heads/master'
-        continue-on-error: true
-        with:
-          path: ~/.cache/sccache
-          key: sccache-build-veryl-${{ github.sha }}
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: veryl-release-verylup
-          path: target/release-verylup/veryl
-          retention-days: 1
-
-  std:
-    needs: build-veryl
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          name: veryl-release-verylup
-          path: target/release-verylup
-      - run: chmod +x target/release-verylup/veryl
-      - name: Setup verilator
-        uses: veryl-lang/setup-verilator@v2.1.0
-      - name: Format check
-        run: ../../../target/release-verylup/veryl fmt --check
-        working-directory: crates/std/veryl
-      - name: Build check
-        run: ../../../target/release-verylup/veryl check
-        working-directory: crates/std/veryl
-      - name: Test
-        run: ../../../target/release-verylup/veryl test --sim verilator
-        working-directory: crates/std/veryl
-
-  heliodor:
-    needs: build-veryl
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          submodules: recursive
-          persist-credentials: false
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          name: veryl-release-verylup
-          path: target/release-verylup
-      - run: chmod +x target/release-verylup/veryl
-      - name: Test
-        run: ../../target/release-verylup/veryl test
-        working-directory: testcases/heliodor
-
-  # The single-hart SoC Linux boot is #[ignore] (long); run it in its own job so
-  # it runs in parallel with the main heliodor tests instead of serializing after
-  # them. It runs on the built-in cc-backend simulator (not verilator).
-  heliodor-boot:
-    needs: build-veryl
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          submodules: recursive
-          persist-credentials: false
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          name: veryl-release-verylup
-          path: target/release-verylup
-      - run: chmod +x target/release-verylup/veryl
-      - name: Test Linux boot
-        run: ../../target/release-verylup/veryl test --ignored --test test_soc_linux_boot
-        working-directory: testcases/heliodor
-
-  cocotb:
-    needs: build-veryl
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          name: veryl-release-verylup
-          path: target/release-verylup
-      - run: chmod +x target/release-verylup/veryl
-      - name: Setup verilator
-        uses: veryl-lang/setup-verilator@v2.1.0
-      - name: Test cocotb 1.9.2
-        run: |
-          pip install "cocotb==1.9.2"
-          target/release-verylup/veryl test --sim verilator testcases/veryl/67_cocotb.veryl
-      - name: Test cocotb 2.0.0
-        run: |
-          pip install "cocotb==2.0.0"
-          target/release-verylup/veryl test --sim verilator testcases/veryl/67_cocotb.veryl
-
-  wasm:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - name: Setup Rust
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update --target wasm32-unknown-unknown
-          rustup default stable
-      - uses: Swatinem/rust-cache@v2.9.3
-        continue-on-error: true
-        with:
-          shared-key: "${{ runner.os }}-wasm"
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Build for wasm
-        run: cargo check --target wasm32-unknown-unknown -p veryl-emitter -p veryl-formatter -p veryl-simulator
-
-  highlightgen:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          submodules: 'true'
-          persist-credentials: false
-      - name: Setup Rust
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-      - uses: Swatinem/rust-cache@v2.9.3
-        continue-on-error: true
-        with:
-          shared-key: "${{ runner.os }}-highlightgen"
-          save-if: ${{ github.ref == 'refs/heads/master' }}
-      - name: Run highlightgen
-        run: cargo run --bin highlightgen -- check
-
-  highlightjs:
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: support/highlightjs
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@v7.1.0
-        with:
-          node-version: '22'
-      - run: npm ci
-      - name: Build and test highlightjs package
-        run: npm test
